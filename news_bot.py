@@ -937,4 +937,30 @@ def cmd_digest(dry_run: bool = False) -> None:
         else f"[台股情報] {taipei_date_str} 無符合條件新聞"
     )
     if dry_run:
-        print("[Dry-Run] 已
+        print("[Dry-Run] 已略過寄信與更新已寄送紀錄。")
+    else:
+        send_gmail(subject, html_body, plain_body)
+        for key in set(new_sent_keys):
+            sent_map[key] = NOW_UTC.isoformat()
+        save_json(SENT_PATH, {"updated_at": NOW_UTC.isoformat(), "sent": sent_map})
+        print(f"已更新去重紀錄 {SENT_PATH}（累計追蹤 {len(sent_map)} 則）。")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="台股個股與產業每日情報機器人")
+    parser.add_argument("--mode", choices=["collect", "digest"], required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    try:
+        if args.mode == "collect":
+            cmd_collect()
+        else:
+            cmd_digest(dry_run=args.dry_run)
+    except Exception as exc:
+        print(f"[錯誤] 執行失敗：{exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
