@@ -358,7 +358,7 @@ def cmd_collect() -> None:
     print(f"暫存更新完成：原有保留 {kept_old} 則，本次新增 {new_count} 則，總計 {len(all_items)} 則。")
 
 
-def discover_flash_model(client: httpx.Client, api_key: str) -> str:
+def discover_flash_models(client: httpx.Client, api_key: str) -> list[str]:
     url = "https://generativelanguage.googleapis.com/v1beta/models"
     resp = client.get(url, headers={"x-goog-api-key": api_key}, timeout=20.0)
     resp.raise_for_status()
@@ -401,9 +401,14 @@ def discover_flash_model(client: httpx.Client, api_key: str) -> str:
         raise RuntimeError(f"找不到可用的 Gemini Flash 模型。回傳範例：{available}")
 
     candidates.sort(reverse=True)
-    chosen = candidates[0][-1]
-    print(f"[提示] 已自動偵測並切換至可用模型：{chosen}")
-    return chosen
+    ordered = []
+    for item in candidates:
+        name = item[-1]
+        if name not in ordered:
+            ordered.append(name)
+
+    print(f"[提示] 偵測到 {len(ordered)} 個可用 Flash 模型（依序）：{', '.join(ordered[:10])}")
+    return ordered
 
 
 def extract_json_object(raw_text: str) -> dict:
@@ -442,46 +447,105 @@ def call_gemini_json(
         "Content-Type": "application/json",
     }
 
+    if "candidates" not in model_state:
+        model_state["candidates"] = [model_state["model"]]
+    if "dead_models" not in model_state:
+        model_state["dead_models"] = set()
+
+    max_real_attempts = 4
+    real_attempts = 0
     last_err = None
-    for attempt in range(4):
-        model = model_state["model"]
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            resp = client.post(endpoint, headers=headers, json=payload, timeout=90.0)
-            if resp.status_code == 404 and not model_state.get("auto_discovered"):
-                print(f"[提示] 模型 {model} 回傳 404，改查金鑰可用清單...")
-                model_state["model"] = discover_flash_model(client, api_key)
+
+    while real_attempts < max_real_attempts:
+        queue = [m for m in model_state["candidates"] if m not in model_state["dead_models"]]
+        if not queue:
+            if not model_state.get("auto_discovered"):
+                discovered = discover_flash_models(client, api_key)
+                model_state["candidates"] = [
+                    m for m in discovered if m not in model_state["dead_models"]
+                ]
                 model_state["auto_discovered"] = True
                 continue
+            break
+
+        model = queue[0]
+        model_state["model"] = model
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req_timeout = httpx.Timeout(60.0 if len(queue) > 1 else 90.0, connect=15.0)
+        t0 = time.monotonic()
+
+        try:
+            resp = client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
+            elapsed = time.monotonic() - t0
+
+            if resp.status_code == 404:
+                print(f"[提示] 模型 {model} 回傳 404（耗時 {elapsed:.1f}s），改換下一個模型...")
+                model_state["dead_models"].add(model)
+                if not model_state.get("auto_discovered"):
+                    discovered = discover_flash_models(client, api_key)
+                    existing = [
+                        m for m in model_state["candidates"] if m not in model_state["dead_models"]
+                    ]
+                    for d in discovered:
+                        if d not in model_state["dead_models"] and d not in existing:
+                            existing.append(d)
+                    model_state["candidates"] = existing
+                    model_state["auto_discovered"] = True
+                last_err = f"{model} HTTP 404"
+                continue
+
+            real_attempts += 1
 
             if resp.status_code in (429, 500, 502, 503, 504):
-                wait_sec = (5, 15, 30, 30)[attempt]
-                print(f"[警告] Gemini HTTP={resp.status_code}，{wait_sec} 秒後重試...")
-                time.sleep(wait_sec)
-                last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                last_err = f"{model} HTTP {resp.status_code}: {resp.text[:250]}"
+                if len(queue) > 1:
+                    model_state["candidates"] = queue[1:] + [queue[0]]
+                    wait_sec = 3
+                else:
+                    wait_sec = 15
+                print(
+                    f"[警告] {model} 回傳 HTTP={resp.status_code}（耗時 {elapsed:.1f}s），"
+                    f"{wait_sec} 秒後切換／重試（{real_attempts}/{max_real_attempts}）..."
+                )
+                if real_attempts < max_real_attempts:
+                    time.sleep(wait_sec)
                 continue
 
             if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini API 錯誤 HTTP={resp.status_code}: {resp.text[:500]}")
+                raise RuntimeError(
+                    f"Gemini API 錯誤（{model}）HTTP={resp.status_code}: {resp.text[:500]}"
+                )
 
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
-                raise RuntimeError(f"Gemini 未回傳候選答案：{json.dumps(data, ensure_ascii=False)[:400]}")
+                raise RuntimeError(
+                    f"Gemini 未回傳候選答案：{json.dumps(data, ensure_ascii=False)[:400]}"
+                )
 
             parts = candidates[0].get("content", {}).get("parts", [])
             texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+            print(f"  [完成] 模型 {model} 回應成功（耗時 {elapsed:.1f}s）")
             return extract_json_object("\n".join(texts))
-        except (httpx.RequestError, ValueError, json.JSONDecodeError) as exc:
-            last_err = f"{type(exc).__name__}: {exc}"
-            if attempt < 3:
-                wait_sec = (5, 15, 30)[attempt]
-                print(f"[警告] 呼叫或解析 Gemini 失敗（{last_err}），{wait_sec} 秒後重試...")
-                time.sleep(wait_sec)
-            else:
-                break
 
-    raise RuntimeError(f"Gemini 多次重試後仍失敗：{last_err}")
+        except (httpx.RequestError, ValueError, json.JSONDecodeError) as exc:
+            elapsed = time.monotonic() - t0
+            real_attempts += 1
+            last_err = f"{model} {type(exc).__name__}: {exc}"
+            if len(queue) > 1:
+                model_state["candidates"] = queue[1:] + [queue[0]]
+                wait_sec = 3
+            else:
+                wait_sec = 10
+            print(
+                f"[警告] {model} 呼叫或解析失敗（{type(exc).__name__}，耗時 {elapsed:.1f}s），"
+                f"{wait_sec} 秒後切換／重試（{real_attempts}/{max_real_attempts}）..."
+            )
+            if real_attempts < max_real_attempts:
+                time.sleep(wait_sec)
+
+    raise RuntimeError(f"Gemini 多次重試與切換模型後仍失敗：{last_err}")
+
 
 
 def fetch_article_content(client: httpx.Client, item: dict) -> dict:
