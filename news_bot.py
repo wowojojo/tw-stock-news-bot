@@ -439,21 +439,171 @@ def discover_flash_models(client: httpx.Client, api_key: str) -> list[str]:
     return ordered
 
 
+_OPEN_JSON_RE = re.compile(r"[\{\[]")
+
+
+def _build_response_schema(prompt: str) -> dict | None:
+    if "### 編號 [1]" in prompt and '"source_id"' in prompt:
+        return {
+            "type": "OBJECT",
+            "properties": {
+                "items": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "source_id": {"type": "INTEGER"},
+                            "merged_ids": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                            "category": {"type": "STRING"},
+                            "title": {"type": "STRING"},
+                            "facts": {"type": "STRING"},
+                            "implication": {"type": "STRING"},
+                        },
+                        "required": [
+                            "source_id",
+                            "merged_ids",
+                            "category",
+                            "title",
+                            "facts",
+                            "implication",
+                        ],
+                    },
+                }
+            },
+            "required": ["items"],
+        }
+    if "【候選新聞清單】" in prompt and '"selected"' in prompt:
+        return {
+            "type": "OBJECT",
+            "properties": {
+                "selected": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "id": {"type": "INTEGER"},
+                            "event": {"type": "STRING"},
+                        },
+                        "required": ["id", "event"],
+                    },
+                }
+            },
+            "required": ["selected"],
+        }
+    return None
+
+
+def _collect_stage_entries(
+    obj,
+    parsed_items: list[dict],
+    parsed_selected: list[dict],
+    seen_source_ids: set,
+    seen_selected_ids: set,
+    flags: dict,
+) -> None:
+    if isinstance(obj, dict):
+        if isinstance(obj.get("items"), list):
+            flags["saw_items"] = True
+            for x in obj["items"]:
+                if isinstance(x, dict):
+                    sid = x.get("source_id")
+                    if isinstance(sid, (int, str)):
+                        if sid not in seen_source_ids:
+                            seen_source_ids.add(sid)
+                            parsed_items.append(x)
+                    else:
+                        parsed_items.append(x)
+        elif "source_id" in obj:
+            flags["saw_items"] = True
+            sid = obj.get("source_id")
+            if isinstance(sid, (int, str)):
+                if sid not in seen_source_ids:
+                    seen_source_ids.add(sid)
+                    parsed_items.append(obj)
+            else:
+                parsed_items.append(obj)
+
+        if isinstance(obj.get("selected"), list):
+            flags["saw_selected"] = True
+            for x in obj["selected"]:
+                if isinstance(x, dict):
+                    eid = x.get("id")
+                    if isinstance(eid, (int, str)):
+                        if eid not in seen_selected_ids:
+                            seen_selected_ids.add(eid)
+                            parsed_selected.append(x)
+                    else:
+                        parsed_selected.append(x)
+        elif "id" in obj and "event" in obj:
+            flags["saw_selected"] = True
+            eid = obj.get("id")
+            if isinstance(eid, (int, str)):
+                if eid not in seen_selected_ids:
+                    seen_selected_ids.add(eid)
+                    parsed_selected.append(obj)
+            else:
+                parsed_selected.append(obj)
+    elif isinstance(obj, list):
+        for x in obj:
+            if isinstance(x, dict) and ("source_id" in x or ("id" in x and "event" in x)):
+                _collect_stage_entries(
+                    x, parsed_items, parsed_selected, seen_source_ids, seen_selected_ids, flags
+                )
+
+
 def extract_json_object(raw_text: str) -> dict:
     txt = (raw_text or "").strip()
     txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
-    txt = re.sub(r"\s*```$", "", txt)
+    txt = re.sub(r"\s*```$", "", txt).strip()
+    if not txt:
+        raise ValueError("Gemini 回傳空白內容")
+
     try:
         obj = json.loads(txt)
         if isinstance(obj, dict):
             return obj
+        if isinstance(obj, list):
+            if any(isinstance(x, dict) and "source_id" in x for x in obj):
+                return {"items": [x for x in obj if isinstance(x, dict)]}
+            if any(isinstance(x, dict) and "id" in x for x in obj):
+                return {"selected": [x for x in obj if isinstance(x, dict)]}
     except json.JSONDecodeError:
         pass
 
-    start = txt.find("{")
-    end = txt.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return json.loads(txt[start : end + 1])
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(txt)
+    parsed_items: list[dict] = []
+    parsed_selected: list[dict] = []
+    seen_source_ids: set = set()
+    seen_selected_ids: set = set()
+    flags = {"saw_items": False, "saw_selected": False}
+    fallback_dict: dict | None = None
+
+    while pos < length:
+        m = _OPEN_JSON_RE.search(txt, pos)
+        if not m:
+            break
+        start = m.start()
+        try:
+            obj, end = decoder.raw_decode(txt, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+
+        _collect_stage_entries(
+            obj, parsed_items, parsed_selected, seen_source_ids, seen_selected_ids, flags
+        )
+        if isinstance(obj, dict) and fallback_dict is None:
+            fallback_dict = obj
+        pos = max(end, start + 1)
+
+    if parsed_items or flags["saw_items"]:
+        return {"items": parsed_items}
+    if parsed_selected or flags["saw_selected"]:
+        return {"selected": parsed_selected}
+    if fallback_dict is not None:
+        return fallback_dict
     raise ValueError(f"Gemini 回傳內容無法解析為 JSON：{txt[:300]}")
 
 
@@ -474,6 +624,8 @@ def call_gemini_json(
         model_state["dead_models"] = set()
     if "no_thinking_models" not in model_state:
         model_state["no_thinking_models"] = set()
+    if "no_schema_models" not in model_state:
+        model_state["no_schema_models"] = set()
 
     if "candidates" not in model_state:
         if manual_model:
@@ -484,6 +636,7 @@ def call_gemini_json(
             model_state["candidates"] = discovered
             model_state["auto_discovered"] = True
 
+    schema = _build_response_schema(prompt)
     level = (os.getenv("GEMINI_THINKING_LEVEL", "").strip() or thinking_level).upper()
     max_real_attempts = 8
     real_attempts = 0
@@ -502,6 +655,9 @@ def call_gemini_json(
             "temperature": 0.2,
             "responseMimeType": "application/json",
         }
+        use_schema = schema is not None and model not in model_state["no_schema_models"]
+        if use_schema:
+            gen_config["responseSchema"] = schema
         if level and model not in model_state["no_thinking_models"]:
             gen_config["thinkingConfig"] = {"thinkingLevel": level}
 
@@ -511,15 +667,23 @@ def call_gemini_json(
         }
         req_timeout = httpx.Timeout(55.0 if len(queue) > 1 else 90.0, connect=15.0)
         t0 = time.monotonic()
+        raw_preview = ""
+        finish_reason = ""
 
         try:
             resp = client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
             elapsed = time.monotonic() - t0
 
-            if resp.status_code == 400 and "thinking" in resp.text.lower() and model not in model_state["no_thinking_models"]:
-                print(f"[提示] {model} 不支援 thinkingLevel={level}，改用模型預設值重試...")
-                model_state["no_thinking_models"].add(model)
-                continue
+            if resp.status_code == 400:
+                low_err = resp.text.lower()
+                if "thinking" in low_err and model not in model_state["no_thinking_models"]:
+                    print(f"[提示] {model} 不支援 thinkingLevel={level}，改用預設思考重試...")
+                    model_state["no_thinking_models"].add(model)
+                    continue
+                if use_schema and ("schema" in low_err or "responseschema" in low_err):
+                    print(f"[提示] {model} 不支援 responseSchema，改用純 JSON 模式重試...")
+                    model_state["no_schema_models"].add(model)
+                    continue
 
             if resp.status_code == 404:
                 print(f"[提示] {model} 回傳 404（耗時 {elapsed:.1f}s），改換下一個模型...")
@@ -527,9 +691,8 @@ def call_gemini_json(
                 last_err = f"{model} HTTP 404"
                 continue
 
-            real_attempts += 1
-
             if resp.status_code == 429:
+                real_attempts += 1
                 print(
                     f"[警告] {model} 回傳 HTTP=429（配額不足或無免費層，耗時 {elapsed:.1f}s），"
                     f"本次略過並切換（{real_attempts}/{max_real_attempts}）..."
@@ -541,6 +704,7 @@ def call_gemini_json(
                 continue
 
             if resp.status_code in (500, 502, 503, 504):
+                real_attempts += 1
                 last_err = f"{model} HTTP {resp.status_code}: {resp.text[:250]}"
                 if len(queue) > 1:
                     model_state["candidates"] = queue[1:] + [queue[0]]
@@ -567,10 +731,31 @@ def call_gemini_json(
                     f"Gemini 未回傳候選答案：{json.dumps(data, ensure_ascii=False)[:400]}"
                 )
 
-            parts = candidates[0].get("content", {}).get("parts", [])
+            cand = candidates[0]
+            finish_reason = str(cand.get("finishReason") or "")
+            parts = cand.get("content", {}).get("parts", [])
             texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
-            print(f"  [完成] 模型 {model}（thinking={level if model not in model_state['no_thinking_models'] else 'default'}）回應成功（耗時 {elapsed:.1f}s）")
-            return extract_json_object("\n".join(texts))
+            combined_text = "\n".join(texts)
+            raw_preview = combined_text
+
+            parsed = None
+            if len(texts) > 1:
+                for part_txt in texts:
+                    try:
+                        parsed = extract_json_object(part_txt)
+                        break
+                    except ValueError:
+                        continue
+            if parsed is None:
+                parsed = extract_json_object(combined_text)
+
+            think_tag = level if model not in model_state["no_thinking_models"] else "default"
+            schema_tag = "on" if use_schema else "off"
+            print(
+                f"  [完成] 模型 {model}（thinking={think_tag}, schema={schema_tag}, "
+                f"finish={finish_reason or 'n/a'}）回應並解析成功（耗時 {elapsed:.1f}s）"
+            )
+            return parsed
 
         except (httpx.RequestError, ValueError, json.JSONDecodeError) as exc:
             elapsed = time.monotonic() - t0
@@ -582,13 +767,23 @@ def call_gemini_json(
             else:
                 wait_sec = 10
             print(
-                f"[警告] {model} 呼叫或解析失敗（{type(exc).__name__}，耗時 {elapsed:.1f}s），"
+                f"[警告] {model} 呼叫或解析失敗（{type(exc).__name__}: {exc}，耗時 {elapsed:.1f}s），"
                 f"{wait_sec} 秒後切換／重試（{real_attempts}/{max_real_attempts}）..."
             )
+            if raw_preview:
+                head = raw_preview[:500].replace("\n", "\\n")
+                tail = raw_preview[-200:].replace("\n", "\\n") if len(raw_preview) > 500 else ""
+                print(
+                    f"  [診斷] finish={finish_reason or 'n/a'} | len={len(raw_preview)} | "
+                    f"開頭：{head}"
+                )
+                if tail:
+                    print(f"  [診斷] 結尾：{tail}")
             if real_attempts < max_real_attempts:
                 time.sleep(wait_sec)
 
     raise RuntimeError(f"Gemini 多次重試與切換模型後仍失敗：{last_err}")
+
 
 
 
