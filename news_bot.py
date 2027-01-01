@@ -364,41 +364,69 @@ def discover_flash_models(client: httpx.Client, api_key: str) -> list[str]:
     resp.raise_for_status()
     models = resp.json().get("models", [])
 
-    candidates = []
+    # 排除無免費層、影音/生圖/專用模型，避免打到 HTTP 429
     banned = (
+        "omni",
+        "carbon",
+        "neon",
+        "argon",
+        "titanium",
+        "nano-banana",
         "image",
         "tts",
         "audio",
         "live",
+        "transcribe",
         "embedding",
         "robotics",
         "computer-use",
         "veo",
         "imagen",
+        "genie",
+        "lyria",
         "deep-research",
         "customtools",
+        "decision",
+        "pro",
     )
+
+    preferred_rank = {
+        "gemini-helium": 100,
+        "gemini-4-hydrogen": 95,
+        "gemini-3.6-flash": 90,
+        "gemini-3.5-flash-lite": 85,
+        "gemini-3.1-flash-lite": 80,
+        "gemini-3.5-flash": 70,
+        "gemini-3.7-flash": 60,
+        "gemini-3.8-flash": 55,
+        "gemini-flash-latest": 40,
+    }
+
+    candidates = []
     for m in models:
         full_name = m.get("name", "")
         if not full_name.startswith("models/gemini-"):
             continue
-        methods = m.get("supportedGenerationMethods", [])
-        if "generateContent" not in methods:
-            continue
-        short_name = full_name.removeprefix("models/")
-        low = short_name.lower()
-        if "flash" not in low or any(b in low for b in banned):
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
             continue
 
-        ver_m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
-        ver = float(ver_m.group(1)) if ver_m else 0.0
-        is_stable = 0 if ("preview" in low or "exp" in low) else 1
-        is_standard = 0 if "lite" in low else 1
-        candidates.append((is_stable, is_standard, ver, -len(short_name), short_name))
+        short_name = full_name.removeprefix("models/")
+        low = short_name.lower()
+        if any(b in low for b in banned):
+            continue
+
+        # 僅保留 helium / hydrogen / flash 系列文字模型
+        if not ("helium" in low or "hydrogen" in low or "flash" in low):
+            continue
+        if "preview" in low or "exp" in low:
+            continue
+
+        rank = preferred_rank.get(low, 20)
+        candidates.append((rank, -len(short_name), short_name))
 
     if not candidates:
         available = [m.get("name", "") for m in models[:15]]
-        raise RuntimeError(f"找不到可用的 Gemini Flash 模型。回傳範例：{available}")
+        raise RuntimeError(f"找不到可用的免費層文字模型。回傳範例：{available}")
 
     candidates.sort(reverse=True)
     ordered = []
@@ -407,7 +435,7 @@ def discover_flash_models(client: httpx.Client, api_key: str) -> list[str]:
         if name not in ordered:
             ordered.append(name)
 
-    print(f"[提示] 偵測到 {len(ordered)} 個可用 Flash 模型（依序）：{', '.join(ordered[:10])}")
+    print(f"[提示] 偵測到 {len(ordered)} 個候選文字模型（依序）：{', '.join(ordered[:10])}")
     return ordered
 
 
@@ -434,75 +462,91 @@ def call_gemini_json(
     api_key: str,
     prompt: str,
     model_state: dict,
+    thinking_level: str = "LOW",
 ) -> dict:
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-        },
-    }
     headers = {
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
 
-    if "candidates" not in model_state:
-        model_state["candidates"] = [model_state["model"]]
+    manual_model = os.getenv("GEMINI_MODEL", "").strip()
     if "dead_models" not in model_state:
         model_state["dead_models"] = set()
+    if "no_thinking_models" not in model_state:
+        model_state["no_thinking_models"] = set()
 
-    max_real_attempts = 4
+    if "candidates" not in model_state:
+        if manual_model:
+            model_state["candidates"] = [manual_model]
+            model_state["auto_discovered"] = True
+        else:
+            discovered = discover_flash_models(client, api_key)
+            model_state["candidates"] = discovered
+            model_state["auto_discovered"] = True
+
+    level = (os.getenv("GEMINI_THINKING_LEVEL", "").strip() or thinking_level).upper()
+    max_real_attempts = 8
     real_attempts = 0
     last_err = None
 
     while real_attempts < max_real_attempts:
         queue = [m for m in model_state["candidates"] if m not in model_state["dead_models"]]
         if not queue:
-            if not model_state.get("auto_discovered"):
-                discovered = discover_flash_models(client, api_key)
-                model_state["candidates"] = [
-                    m for m in discovered if m not in model_state["dead_models"]
-                ]
-                model_state["auto_discovered"] = True
-                continue
             break
 
         model = queue[0]
         model_state["model"] = model
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        req_timeout = httpx.Timeout(60.0 if len(queue) > 1 else 90.0, connect=15.0)
+
+        gen_config: dict = {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        }
+        if level and model not in model_state["no_thinking_models"]:
+            gen_config["thinkingConfig"] = {"thinkingLevel": level}
+
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": gen_config,
+        }
+        req_timeout = httpx.Timeout(55.0 if len(queue) > 1 else 90.0, connect=15.0)
         t0 = time.monotonic()
 
         try:
             resp = client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
             elapsed = time.monotonic() - t0
 
+            if resp.status_code == 400 and "thinking" in resp.text.lower() and model not in model_state["no_thinking_models"]:
+                print(f"[提示] {model} 不支援 thinkingLevel={level}，改用模型預設值重試...")
+                model_state["no_thinking_models"].add(model)
+                continue
+
             if resp.status_code == 404:
-                print(f"[提示] 模型 {model} 回傳 404（耗時 {elapsed:.1f}s），改換下一個模型...")
+                print(f"[提示] {model} 回傳 404（耗時 {elapsed:.1f}s），改換下一個模型...")
                 model_state["dead_models"].add(model)
-                if not model_state.get("auto_discovered"):
-                    discovered = discover_flash_models(client, api_key)
-                    existing = [
-                        m for m in model_state["candidates"] if m not in model_state["dead_models"]
-                    ]
-                    for d in discovered:
-                        if d not in model_state["dead_models"] and d not in existing:
-                            existing.append(d)
-                    model_state["candidates"] = existing
-                    model_state["auto_discovered"] = True
                 last_err = f"{model} HTTP 404"
                 continue
 
             real_attempts += 1
 
-            if resp.status_code in (429, 500, 502, 503, 504):
+            if resp.status_code == 429:
+                print(
+                    f"[警告] {model} 回傳 HTTP=429（配額不足或無免費層，耗時 {elapsed:.1f}s），"
+                    f"本次略過並切換（{real_attempts}/{max_real_attempts}）..."
+                )
+                model_state["dead_models"].add(model)
+                last_err = f"{model} HTTP 429: {resp.text[:250]}"
+                if real_attempts < max_real_attempts:
+                    time.sleep(2)
+                continue
+
+            if resp.status_code in (500, 502, 503, 504):
                 last_err = f"{model} HTTP {resp.status_code}: {resp.text[:250]}"
                 if len(queue) > 1:
                     model_state["candidates"] = queue[1:] + [queue[0]]
-                    wait_sec = 3
+                    wait_sec = 2
                 else:
-                    wait_sec = 15
+                    wait_sec = 12
                 print(
                     f"[警告] {model} 回傳 HTTP={resp.status_code}（耗時 {elapsed:.1f}s），"
                     f"{wait_sec} 秒後切換／重試（{real_attempts}/{max_real_attempts}）..."
@@ -525,7 +569,7 @@ def call_gemini_json(
 
             parts = candidates[0].get("content", {}).get("parts", [])
             texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
-            print(f"  [完成] 模型 {model} 回應成功（耗時 {elapsed:.1f}s）")
+            print(f"  [完成] 模型 {model}（thinking={level if model not in model_state['no_thinking_models'] else 'default'}）回應成功（耗時 {elapsed:.1f}s）")
             return extract_json_object("\n".join(texts))
 
         except (httpx.RequestError, ValueError, json.JSONDecodeError) as exc:
@@ -534,7 +578,7 @@ def call_gemini_json(
             last_err = f"{model} {type(exc).__name__}: {exc}"
             if len(queue) > 1:
                 model_state["candidates"] = queue[1:] + [queue[0]]
-                wait_sec = 3
+                wait_sec = 2
             else:
                 wait_sec = 10
             print(
@@ -545,6 +589,7 @@ def call_gemini_json(
                 time.sleep(wait_sec)
 
     raise RuntimeError(f"Gemini 多次重試與切換模型後仍失敗：{last_err}")
+
 
 
 
