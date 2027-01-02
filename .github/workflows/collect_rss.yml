@@ -3,7 +3,7 @@ name: Collect RSS
 on:
   schedule:
     # UTC 每 4 小時第 15 分 = 台北時間 00:15, 04:15, 08:15, 12:15, 16:15, 20:15
-    - cron: "15 */4 * * *"
+    - cron: "15 */2 * * *"
   workflow_dispatch:
 
 permissions:
