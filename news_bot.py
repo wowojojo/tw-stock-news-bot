@@ -115,7 +115,6 @@ HARD_EXCLUDE_KEYWORDS = (
     "雙贏彩",
     "三星彩",
     "四星彩",
-    "開獎",
     "統一發票",
     "星座",
     "運勢",
@@ -418,6 +417,9 @@ def cmd_collect() -> None:
 
                     clean_url, key = normalize_url_and_key(raw_link)
                     summary = strip_html(e.get("summary") or e.get("description") or "")
+                    if summary == "內文連結":
+                        summary = ""
+    
                     pub_dt = parse_entry_time(e, feed_cfg["naive_tz"])
                     effective_dt = pub_dt or NOW_UTC
                     if effective_dt < retention_cutoff:
@@ -911,6 +913,8 @@ def fetch_article_content(client: httpx.Client, item: dict) -> dict:
     url = item["url"]
     source = item["source"]
     rss_summary = (item.get("summary") or "").strip()
+    if rss_summary == "內文連結":
+        rss_summary = ""    
     result = dict(item)
     result["content"] = rss_summary
     result["content_status"] = "rss_only"
@@ -972,6 +976,8 @@ def build_stage1_prompt(candidates: list[dict], taipei_now_str: str) -> str:
     for idx, item in enumerate(candidates, start=1):
         t_str = format_taipei_time(item.get("pub_utc") or item.get("first_seen_utc"))
         summ = item.get("summary", "").strip()
+        if summ == "內文連結":
+            summ = ""        
         if len(summ) > 140:
             summ = summ[:140] + "…"
         summ_part = f"｜摘要：{summ}" if summ else "｜摘要：(無，請依標題公平判斷)"
@@ -1053,6 +1059,8 @@ def build_stage2_prompt(articles: list[dict], taipei_now_str: str) -> str:
    - **指標**：是營收、營業利益、稅後淨利、毛利、資本支出，還是預估值？（嚴禁把營收寫成「賺進／淨利」）
    - **期間**：是單月、單季、前三季、全年，還是某特定年度預估？
    - **單位**：元、百萬元、億元、兆元、美元或百分比，不得混用或自行換算猜測。
+   - **方向與限定詞**：`title` 與 `facts` 的時間及幅度限定詞（如最快／最慢、逾／低於、至少／至多、預計／已確定）必須與原文完全一致，嚴禁互換或誇大。
+   - **明確年份**：凡季別、累計數據與「今年／去年／明年」等相對時間詞，一律在 `title` 與 `facts` 改寫為明確西元年（如 `2026年前三季`、`2027年`）。   
    若僅有 RSS 摘要且缺乏具體數據，請如實說明資訊有限，或直接剔除。
 5. **台股標的落地（tickers）**：
    - 只要原文正文（含表格或點名段落）有提及具體台股上市櫃公司，必須列入 `tickers`，格式如 `台積電(2330)`（若原文沒給代號且你確定該公司代號，可直接補上；若為興櫃／未上市櫃或無法確定代號，寫如 `景美科技(未上市/興櫃或待查)`，切勿亂猜數字代號）。
@@ -1447,7 +1455,7 @@ def cmd_digest(dry_run: bool = False) -> None:
                     stage2_prompt,
                     model_state,
                     thinking_level=stage2_thinking,
-                    timeout_sec=85.0,
+                    timeout_sec=120.0,
                     stage_budget_sec=270.0,
                     max_real_attempts=5,
                 )
