@@ -115,6 +115,8 @@ HARD_EXCLUDE_KEYWORDS = (
     "雙贏彩",
     "三星彩",
     "四星彩",
+    "開獎號碼"
+    "獎號"
     "統一發票",
     "星座",
     "運勢",
@@ -916,6 +918,7 @@ def fetch_article_content(client: httpx.Client, item: dict) -> dict:
     if rss_summary == "內文連結":
         rss_summary = ""    
     result = dict(item)
+    result["summary"] = rss_summary
     result["content"] = rss_summary
     result["content_status"] = "rss_only"
 
@@ -1447,7 +1450,7 @@ def cmd_digest(dry_run: bool = False) -> None:
                 time.sleep(1.0)
 
             if fetched_articles:
-                print(f"[2/2] 執行 Gemini 終審與合併排序（目標思考等級：{stage2_thinking}，單次逾時 85s）...")
+                print(f"[2/2] 執行 Gemini 終審與合併排序（目標思考等級：{stage2_thinking}，單次逾時 120s）...")
                 stage2_prompt = build_stage2_prompt(fetched_articles, taipei_now_str)
                 stage2_res, stage2_meta = call_gemini_json(
                     client,
